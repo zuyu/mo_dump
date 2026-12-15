@@ -1,0 +1,170 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// The expected relations are the dependencies MatrixOne recorded for each
+// view in database d, where z_source, s, t, q, p, a, b, target, y, z and c
+// are tables: `current` from a server with the current CTE rules (main
+// 948840543b, every view stamped cte_scope_protocol 1), `old` from a server
+// before them (3164bef512, no marker). An old view that the current rules
+// bind differently must be refused, since CREATE VIEW at restore applies the
+// current rules. oldErr "-" marks syntax the old server did not accept.
+func TestViewCTEScopeMatchesServer(t *testing.T) {
+	for _, tt := range []struct {
+		name, query  string
+		current, old []string
+		oldErr       string
+	}{
+		{name: "reviewer_displaced", query: "WITH z_source AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z_source), z_source AS (SELECT 2 AS x) SELECT x FROM a) w",
+			oldErr: "z_source reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "reviewer_wrapper", query: "WITH c AS (WITH q AS (SELECT x FROM z_source) (SELECT x FROM q)) SELECT c.x FROM c",
+			current: []string{"z_source"}, oldErr: "-"},
+		{name: "paren_with_merge", query: "WITH a AS (SELECT x FROM s) (WITH b AS (SELECT x FROM t) SELECT a.x FROM a, b)",
+			current: []string{"s", "t"}, oldErr: "-"},
+		{name: "masked_no_outer", query: "WITH a AS (SELECT x FROM p), p AS (SELECT 1 AS x) SELECT * FROM a",
+			current: []string{"p"}, old: []string{"p"}},
+		{name: "nested_forward_shadow", query: "WITH p AS (SELECT 42 AS x) SELECT * FROM (WITH y AS (SELECT * FROM p), p AS (SELECT 7 AS x) SELECT * FROM y) q",
+			oldErr: "p reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "recursive", query: "WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x+1 FROM r WHERE x < 3) SELECT * FROM r"},
+		{name: "recursive_forward", query: "WITH RECURSIVE a AS (SELECT x FROM b), b AS (SELECT 1 AS x) SELECT * FROM a",
+			current: []string{"b"}, old: []string{"b"}},
+		{name: "masked_in_scalar", query: "WITH s AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT (SELECT max(x) FROM s) AS x), s AS (SELECT 2 AS x) SELECT * FROM a) w",
+			oldErr: "s reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "masked_in_inner_body", query: "WITH a AS (WITH b AS (SELECT x FROM q), q AS (SELECT 1 AS x) SELECT * FROM b) SELECT * FROM a",
+			current: []string{"q"}, old: []string{"q"}},
+		{name: "displaced_earlier_sibling", query: "WITH q AS (SELECT 5 AS x), a AS (WITH b AS (SELECT x FROM q), q AS (SELECT 1 AS x) SELECT * FROM b) SELECT * FROM a",
+			oldErr: "q reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "displaced_later_sibling", query: "WITH a AS (WITH b AS (SELECT x FROM q), q AS (SELECT 1 AS x) SELECT * FROM b), q AS (SELECT 5 AS x) SELECT * FROM a",
+			current: []string{"q"}, old: []string{"q"}},
+		{name: "wrapper_order_subquery", query: "WITH c AS ((SELECT x FROM s) ORDER BY (SELECT max(x) FROM target)) SELECT * FROM c",
+			current: []string{"s", "target"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
+		// Same relations, different rows: LIMIT then ORDER BY, or one block.
+		{name: "paren_with_paging", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 2) ORDER BY x",
+			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		// The old analysis refuses a CTE named in its own body; it never
+		// guesses, and the current rules match the server.
+		{name: "self_reference", query: "WITH t AS (SELECT x FROM t) SELECT * FROM t",
+			current: []string{"t"}, oldErr: "nonrecursive CTE t references itself"},
+		{name: "inner_same_name", query: "WITH s AS (SELECT 1 AS x) SELECT * FROM (WITH s AS (SELECT x FROM s) SELECT * FROM s) w",
+			oldErr: "nonrecursive CTE s references itself"},
+		{name: "union_body", query: "WITH c AS ((SELECT x FROM s) UNION (SELECT x FROM t)) SELECT * FROM c",
+			current: []string{"s", "t"}, old: []string{"s", "t"}},
+		{name: "displaced_chain", query: "WITH z AS (SELECT 1 AS x) SELECT * FROM (WITH z AS (SELECT 2 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z), z AS (SELECT 3 AS x) SELECT * FROM a) i) o",
+			oldErr: "z reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "masked_in_derived", query: "WITH s AS (SELECT 9 AS x) SELECT * FROM (WITH a AS (SELECT * FROM (SELECT x FROM s) d), s AS (SELECT 1 AS x) SELECT * FROM a) w",
+			oldErr: "s reads a table or view by the old rules and a CTE by the current ones"},
+		{name: "unused_cte", query: "WITH c AS (SELECT x FROM s) SELECT 1 AS x"},
+		{name: "outer_order_reads_cte", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a) ORDER BY (SELECT max(x) FROM a)",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "sibling_earlier", query: "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "inner_with_reads_outer", query: "WITH a AS (SELECT x FROM s) SELECT * FROM (WITH b AS (SELECT x FROM a) SELECT * FROM b) w",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "body_with_shadows_outer", query: "WITH q AS (SELECT x FROM s), c AS (WITH q AS (SELECT x FROM t) SELECT x FROM q) SELECT * FROM c",
+			current: []string{"t"}, old: []string{"t"}},
+		{name: "masked_two_levels", query: "WITH s AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (WITH b AS (SELECT x FROM s) SELECT * FROM b), s AS (SELECT 2 AS x) SELECT * FROM a) w",
+			current: []string{"s"}, old: []string{"s"}},
+		// The masked name skips a same-name CTE declared inside the body.
+		{name: "inner_decl_masked", query: "WITH a AS (WITH s AS (SELECT 1 AS x) SELECT x FROM s), s AS (SELECT 2 AS x) SELECT * FROM a",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "inner_decl_masked_outer", query: "WITH s AS (SELECT 3 AS x) SELECT * FROM (WITH a AS (WITH s AS (SELECT 1 AS x) SELECT x FROM s), s AS (SELECT 2 AS x) SELECT * FROM a) w",
+			oldErr: "s reads a table or view by the old rules and a CTE by the current ones"},
+		// The displaced definition is the CTE being bound: not in scope.
+		{name: "outer_in_binding", query: "WITH s AS (SELECT * FROM (WITH a AS (SELECT x FROM s), s AS (SELECT 1 AS x) SELECT * FROM a) w) SELECT * FROM s",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "masked_subquery_frame", query: "WITH s AS (SELECT 3 AS x) SELECT * FROM (WITH a AS (SELECT * FROM t WHERE x IN (SELECT x FROM s)), s AS (SELECT 2 AS x) SELECT * FROM a) w",
+			current: []string{"t"}, oldErr: "s reads a table or view by the old rules and a CTE by the current ones"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			marker := currentCTEScopeProtocol
+			refs, err := cteScopeReferences(tt.query, &marker)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tt.current, refs, "current rules")
+			if tt.oldErr == "-" {
+				return
+			}
+			refs, err = cteScopeReferences(tt.query, nil)
+			if tt.oldErr != "" {
+				require.ErrorContains(t, err, tt.oldErr)
+				return
+			}
+			require.NoError(t, err)
+			require.ElementsMatch(t, tt.old, refs, "old rules")
+		})
+	}
+}
+
+func cteScopeReferences(query string, marker *int64) ([]string, error) {
+	definition := viewDefinition{Stmt: "CREATE VIEW v AS " + query, DefaultDatabase: "d", CTEScopeProtocol: marker}
+	analysis, err := analyzeDumpView(context.Background(), dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition}, viewSQLMode{lowerCaseTableNames: 1})
+	if err != nil {
+		return nil, err
+	}
+	var refs []string
+	for ref := range analysis.references {
+		refs = append(refs, ref.name)
+	}
+	return refs, nil
+}
+
+// The reviewed dumps: with the current rules a masked name reads the
+// displaced CTE, so a view z_source that reads the consumer is no cycle; and
+// a parenthesized CTE body keeps its WITH, so the consumer follows the view
+// z_source it reads.
+func TestOrderViewsByCurrentCTEScope(t *testing.T) {
+	marker := currentCTEScopeProtocol
+	view := func(name, query string) dumpView {
+		definition := viewDefinition{Stmt: "CREATE VIEW " + name + " AS " + query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
+		return dumpView{name: viewName{"d", name}, create: definition.Stmt, definition: &definition}
+	}
+	mode := viewSQLMode{lowerCaseTableNames: 1}
+
+	consumer := view("consumer", "WITH z_source AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z_source), z_source AS (SELECT 2 AS x) SELECT x FROM a) w")
+	source := view("z_source", "SELECT x FROM consumer")
+	ordered, err := orderDumpViews(context.Background(), []dumpView{source, consumer}, mode)
+	require.NoError(t, err)
+	require.Equal(t, []viewName{{"d", "consumer"}, {"d", "z_source"}}, []viewName{ordered[0].name, ordered[1].name})
+
+	consumer = view("a_consumer", "WITH c AS (WITH q AS (SELECT x FROM z_source) (SELECT x FROM q)) SELECT c.x FROM c")
+	source = view("z_source", "SELECT 1 AS x")
+	ordered, err = orderDumpViews(context.Background(), []dumpView{consumer, source}, mode)
+	require.NoError(t, err)
+	require.Equal(t, []viewName{{"d", "z_source"}, {"d", "a_consumer"}}, []viewName{ordered[0].name, ordered[1].name})
+}
+
+// A marker this client does not know names rules it cannot follow.
+func TestViewCTEScopeProtocolValues(t *testing.T) {
+	for _, tt := range []struct {
+		marker *int64
+		want   cteScopeGeneration
+	}{{nil, cteScopeUnmarked}, {new(int64), 0}, {ptr(currentCTEScopeProtocol), cteScopeCurrent}, {ptr(2), 0}} {
+		mode, err := viewDefinition{CTEScopeProtocol: tt.marker}.parserMode(viewSQLMode{})
+		if tt.want == 0 {
+			require.ErrorContains(t, err, "unsupported persisted cte_scope_protocol")
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, tt.want, mode.cteScope)
+	}
+}
+
+func ptr(v int64) *int64 { return &v }

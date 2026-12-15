@@ -84,9 +84,18 @@ func analyzeView(ctx context.Context, database, ddl string, mode viewSQLMode) (v
 	default:
 		return viewAnalysis{}, fmt.Errorf("expected CREATE VIEW or ALTER VIEW")
 	}
-	collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{})}
+	collector := viewReferenceCollector{defaultDatabase: database, refs: make(map[viewName]struct{}), current: mode.cteScope == cteScopeCurrent}
+	if mode.cteScope == cteScopeUnmarked {
+		collector.bound = &viewBindings{ctes: make(map[*tree.TableName]*tree.CTE)}
+	}
 	if err := collector.walk(reflect.ValueOf(query), nil); err != nil {
 		return viewAnalysis{}, err
+	}
+	if mode.cteScope == cteScopeUnmarked {
+		if err := checkCTEReplay(database, query, &collector); err != nil {
+			return viewAnalysis{}, err
+		}
+		collector.bound = nil
 	}
 	analysis := viewAnalysis{
 		references: collector.refs, usesDefaultDatabase: collector.usesDefaultDatabase, create: ddl,

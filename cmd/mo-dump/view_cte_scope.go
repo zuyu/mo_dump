@@ -1,0 +1,282 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"fmt"
+	"reflect"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+)
+
+// MatrixOne binds CTE names in a view by one of two sets of rules. A view
+// saved with cte_scope_protocol uses the current rules; a view saved before
+// the marker existed keeps the old rules, but CREATE VIEW at restore always
+// applies the current ones.
+type cteScopeGeneration int
+
+const (
+	// The zero value, for a view without a persisted definition: analyzed
+	// by the old rules only.
+	_ cteScopeGeneration = iota
+	// A persisted definition without the marker.
+	cteScopeUnmarked
+	// A persisted definition with the current marker.
+	cteScopeCurrent
+)
+
+// The cte_scope_protocol value of the current rules.
+const currentCTEScopeProtocol int64 = 1
+
+// viewCTEOwner is one CTE whose body encloses a scope (cteOwnerNode).
+type viewCTEOwner struct {
+	cte  *viewCTE
+	next *viewCTEOwner
+}
+
+// pending reports whether cte is a later declaration of the WITH of a CTE
+// whose body is being bound: such a name is not in scope yet.
+func (o *viewCTEOwner) pending(name string, cte *viewCTE) bool {
+	for ; o != nil; o = o.next {
+		if o.cte.block[name] == cte && cte.ordinal > o.cte.ordinal {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeViewCTEs returns the declarations visible after a WITH by the current
+// rules (preprocessCte): the enclosing ones stay visible, the new ones
+// shadow them, and each new one remembers the definition it displaced.
+func mergeViewCTEs(scope *viewCTEScope, declared []*viewCTE) map[string]*viewCTE {
+	merged := make(map[string]*viewCTE, len(scope.bindings)+len(declared))
+	for name, binding := range scope.bindings {
+		merged[name] = binding
+	}
+	for _, binding := range declared {
+		if outer := scope.bindings[binding.name]; outer != nil && outer.with != binding.with {
+			binding.shadowed = outer
+		} else {
+			for parent := scope.parent; parent != nil; parent = parent.parent {
+				if outer := parent.bindings[binding.name]; outer != nil && outer.with != binding.with {
+					binding.shadowed = outer
+					break
+				}
+			}
+		}
+		merged[binding.name] = binding
+	}
+	return merged
+}
+
+// find resolves an unqualified relation name to a CTE by the current rules
+// (BindContext.findCTE), or returns nil for a catalog relation. A name that a
+// later declaration of the same WITH masks resolves to the definition that
+// declaration displaced, instead of falling through to the catalog.
+func (s *viewCTEScope) find(name string) *viewCTE {
+	if s == nil {
+		return nil
+	}
+	if s.active.masked(name) {
+		current := s.active
+		for frame := s; frame != nil; frame = frame.parent {
+			if frame != s && frame.active.masked(name) && frame.active != current {
+				// Another CTE's pending declaration bounds the lookup.
+				if binding := frame.bindings[name]; binding != nil && binding != current && binding.with == current.with {
+					if outer := s.displaced(name, binding); outer != nil {
+						return outer
+					}
+				}
+				return nil
+			}
+			if binding := frame.bindings[name]; binding != nil {
+				if binding != current && binding.with == current.with {
+					if outer := s.displaced(name, binding); outer != nil {
+						return outer
+					}
+				} else if !binding.declaredInside(current) && s.visible(name, binding) {
+					return binding
+				}
+			}
+		}
+		return nil
+	}
+	if binding := s.bindings[name]; binding != nil && (binding.recursive || !s.inBinding(binding)) {
+		if s.owners.pending(name, binding) {
+			return s.displaced(name, binding)
+		}
+		return binding
+	}
+	for parent := s.parent; parent != nil; parent = parent.parent {
+		if parent.active.masked(name) {
+			if binding := parent.bindings[name]; binding != nil && s.owners.pending(name, binding) {
+				return s.displaced(name, binding)
+			}
+			return nil
+		}
+		if binding := parent.bindings[name]; binding != nil && (binding.recursive || !s.inBinding(binding)) {
+			if s.owners.pending(name, binding) {
+				return s.displaced(name, binding)
+			}
+			return binding
+		}
+	}
+	return nil
+}
+
+// displaced follows the definitions a pending declaration displaced and
+// returns the first one in scope here (displacedVisibleCandidate).
+func (s *viewCTEScope) displaced(name string, binding *viewCTE) *viewCTE {
+	for binding != nil {
+		outer := binding.shadowed
+		if outer == nil || outer == binding {
+			return nil
+		}
+		if s.visible(name, outer) {
+			return outer
+		}
+		binding = outer
+	}
+	return nil
+}
+
+// visible reports whether a displaced definition may serve the lookup: it is
+// not being bound (unless recursive) and is not itself still pending.
+func (s *viewCTEScope) visible(name string, binding *viewCTE) bool {
+	return (binding.recursive || !s.inBinding(binding)) && !s.owners.pending(name, binding)
+}
+
+// inBinding reports whether the CTE's own body encloses this scope.
+func (s *viewCTEScope) inBinding(binding *viewCTE) bool {
+	for scope := s; scope != nil; scope = scope.parent {
+		if scope.active == binding {
+			return true
+		}
+	}
+	return false
+}
+
+// declaredInside reports whether the CTE was declared inside owner's body.
+func (c *viewCTE) declaredInside(owner *viewCTE) bool {
+	if c.scope == nil {
+		return false
+	}
+	for node := c.scope.owners; node != nil; node = node.next {
+		if node.cte == owner {
+			return true
+		}
+	}
+	return false
+}
+
+// viewBindings records, in walk order, how each unqualified relation name
+// was bound: to a CTE declaration, or to nil for a catalog relation.
+type viewBindings struct {
+	names []*tree.TableName
+	ctes  map[*tree.TableName]*tree.CTE
+}
+
+func (b *viewBindings) add(name *tree.TableName, binding *viewCTE) {
+	if b == nil {
+		return
+	}
+	if _, seen := b.ctes[name]; !seen {
+		b.names = append(b.names, name)
+	}
+	if binding == nil {
+		b.ctes[name] = nil
+	} else {
+		b.ctes[name] = binding.ast
+	}
+}
+
+func hasQueryClauses(query *tree.Select) bool {
+	return query.With != nil || len(query.OrderBy) > 0 || query.Limit != nil || query.TimeWindow != nil || query.RankOption != nil
+}
+
+// noteLayerClauses records a parenthesized query whose clauses the two rules
+// apply differently. The old rules flatten the ORDER BY and LIMIT of every
+// layer into one query block and ignore an inner TIME WINDOW; the current
+// rules apply each layer of a WITH query in turn and use the inner TIME
+// WINDOW.
+func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
+	hasWith, paged := false, 0
+	for i, layer := range layers {
+		hasWith = hasWith || layer.With != nil
+		if len(layer.OrderBy) > 0 || layer.Limit != nil {
+			paged++
+		}
+		if i > 0 && layer.TimeWindow != nil {
+			c.change("the old rules ignore the TIME WINDOW of a parenthesized query")
+		}
+	}
+	if hasWith && paged > 1 {
+		c.change("the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one")
+	}
+}
+
+func (c *viewReferenceCollector) change(reason string) {
+	if c.changed == "" {
+		c.changed = reason
+	}
+}
+
+// checkCTEReplay rejects a view saved before the current CTE rules when
+// recreating it would bind it differently: CREATE VIEW at restore applies
+// the current rules, and no SQL statement keeps the old ones. old is the
+// completed walk by the old rules, with its bindings recorded.
+func checkCTEReplay(database string, query *tree.Select, old *viewReferenceCollector) error {
+	current := viewReferenceCollector{
+		defaultDatabase: database, refs: make(map[viewName]struct{}), current: true,
+		bound: &viewBindings{ctes: make(map[*tree.TableName]*tree.CTE)},
+	}
+	if err := current.walk(reflect.ValueOf(query), nil); err != nil {
+		return replayError(err.Error())
+	}
+	if old.changed != "" {
+		return replayError(old.changed)
+	}
+	for _, names := range [][]*tree.TableName{old.bound.names, current.bound.names} {
+		for _, name := range names {
+			was, wasBound := old.bound.ctes[name]
+			now, nowBound := current.bound.ctes[name]
+			if wasBound == nowBound && was == now {
+				continue
+			}
+			if was != nil && now != nil {
+				return replayError(fmt.Sprintf("%s reads another declaration of that CTE by the current rules", string(name.ObjectName)))
+			}
+			return replayError(fmt.Sprintf("%s reads %s by the old rules and %s by the current ones",
+				string(name.ObjectName), describeBinding(was, wasBound), describeBinding(now, nowBound)))
+		}
+	}
+	return nil
+}
+
+func describeBinding(cte *tree.CTE, bound bool) string {
+	switch {
+	case !bound:
+		return "nothing (its CTE is unused)"
+	case cte == nil:
+		return "a table or view"
+	default:
+		return "a CTE"
+	}
+}
+
+func replayError(reason string) error {
+	return fmt.Errorf("the view was saved before MatrixOne's current CTE scope rules, and recreating it at restore would change its results (%s); "+
+		"recreate it with CREATE OR REPLACE VIEW, which applies the current rules, and dump again", reason)
+}
