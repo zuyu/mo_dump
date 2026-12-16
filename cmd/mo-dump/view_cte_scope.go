@@ -245,8 +245,32 @@ func checkCTEReplay(database string, query *tree.Select, old *viewReferenceColle
 	if err := current.walk(reflect.ValueOf(query), nil); err != nil {
 		return replayError(err.Error())
 	}
+	if change := cteBindingChange(old, &current); change != "" {
+		return replayError(change)
+	}
+	return nil
+}
+
+// oldRulesChange describes how a server with the old CTE rules would bind a
+// view saved by the current ones differently, or returns "" when it binds
+// the view the same. current is the completed walk by the current rules,
+// with its bindings recorded.
+func oldRulesChange(database string, query *tree.Select, current *viewReferenceCollector) string {
+	old := viewReferenceCollector{
+		defaultDatabase: database, refs: make(map[viewName]struct{}),
+		bound: &viewBindings{ctes: make(map[*tree.TableName]*tree.CTE)},
+	}
+	if err := old.walk(reflect.ValueOf(query), nil); err != nil {
+		return err.Error()
+	}
+	return cteBindingChange(&old, current)
+}
+
+// cteBindingChange compares a walk by the old rules with one by the current
+// rules and describes the first difference, or returns "".
+func cteBindingChange(old, current *viewReferenceCollector) string {
 	if old.changed != "" {
-		return replayError(old.changed)
+		return old.changed
 	}
 	for _, names := range [][]*tree.TableName{old.bound.names, current.bound.names} {
 		for _, name := range names {
@@ -256,14 +280,25 @@ func checkCTEReplay(database string, query *tree.Select, old *viewReferenceColle
 				continue
 			}
 			if was != nil && now != nil {
-				return replayError(fmt.Sprintf("%s reads another declaration of that CTE by the current rules", string(name.ObjectName)))
+				return fmt.Sprintf("%s reads another declaration of that CTE by the current rules", string(name.ObjectName))
 			}
-			return replayError(fmt.Sprintf("%s reads %s by the old rules and %s by the current ones",
-				string(name.ObjectName), describeBinding(was, wasBound), describeBinding(now, nowBound)))
+			return fmt.Sprintf("%s reads %s by the old rules and %s by the current ones",
+				string(name.ObjectName), describeBinding(was, wasBound), describeBinding(now, nowBound))
 		}
 	}
-	return nil
+	return ""
 }
+
+// currentRulesGuard fails while it is bound by a server with the old CTE
+// rules, before the script recreates a view those rules would bind
+// differently. Under the old rules the later sibling CTE masks the outer
+// one, so the name falls through to the catalog, where no such table
+// exists, and the error names the requirement. The current rules read the
+// outer CTE; the statement then returns no rows.
+const currentRulesGuard = "-- The next view binds its CTEs by MatrixOne's current scope rules, and a server with the old rules would bind it differently.\n" +
+	"-- On such a server the following statement fails: restore this dump on a server with the current rules.\n" +
+	"WITH modump_requires_current_cte_scope_rules AS (SELECT 1 AS x) SELECT x FROM (WITH a AS (SELECT x FROM modump_requires_current_cte_scope_rules), " +
+	"modump_requires_current_cte_scope_rules AS (SELECT 2 AS x) SELECT x FROM a) w WHERE x = 0;\n"
 
 func describeBinding(cte *tree.CTE, bound bool) string {
 	switch {

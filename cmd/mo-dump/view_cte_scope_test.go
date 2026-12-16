@@ -15,7 +15,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,6 +30,9 @@ import (
 // before them (3164bef512, no marker). An old view that the current rules
 // bind differently must be refused, since CREATE VIEW at restore applies the
 // current rules. oldErr "-" marks syntax the old server did not accept.
+// Restoring a current view on a server with the old rules is the same
+// change in the other direction: the dump guards exactly the current views
+// whose old copies it refuses.
 func TestViewCTEScopeMatchesServer(t *testing.T) {
 	for _, tt := range []struct {
 		name, query  string
@@ -96,13 +101,18 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			marker := currentCTEScopeProtocol
-			refs, err := cteScopeReferences(tt.query, &marker)
+			refs, oldRules, err := cteScopeReferences(tt.query, &marker)
 			require.NoError(t, err)
 			require.ElementsMatch(t, tt.current, refs, "current rules")
 			if tt.oldErr == "-" {
 				return
 			}
-			refs, err = cteScopeReferences(tt.query, nil)
+			if tt.oldErr == "" {
+				require.Empty(t, oldRules, "a server with the old rules binds the view the same")
+			} else {
+				require.Contains(t, oldRules, tt.oldErr, "a server with the old rules binds the view differently")
+			}
+			refs, _, err = cteScopeReferences(tt.query, nil)
 			if tt.oldErr != "" {
 				require.ErrorContains(t, err, tt.oldErr)
 				return
@@ -113,17 +123,17 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 	}
 }
 
-func cteScopeReferences(query string, marker *int64) ([]string, error) {
+func cteScopeReferences(query string, marker *int64) ([]string, string, error) {
 	definition := viewDefinition{Stmt: "CREATE VIEW v AS " + query, DefaultDatabase: "d", CTEScopeProtocol: marker}
 	analysis, err := analyzeDumpView(context.Background(), dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition}, viewSQLMode{lowerCaseTableNames: 1})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var refs []string
 	for ref := range analysis.references {
 		refs = append(refs, ref.name)
 	}
-	return refs, nil
+	return refs, analysis.oldRulesChange, nil
 }
 
 // The reviewed dumps: with the current rules a masked name reads the
@@ -149,6 +159,42 @@ func TestOrderViewsByCurrentCTEScope(t *testing.T) {
 	ordered, err = orderDumpViews(context.Background(), []dumpView{consumer, source}, mode)
 	require.NoError(t, err)
 	require.Equal(t, []viewName{{"d", "z_source"}, {"d", "a_consumer"}}, []viewName{ordered[0].name, ordered[1].name})
+}
+
+// A current view that the old rules bind differently is preceded by the
+// guard, which fails on a server with the old rules before the view is
+// recreated; a view both rules bind the same has none.
+func TestCurrentRulesGuard(t *testing.T) {
+	const displaced = "WITH z_source AS (SELECT 1 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z_source), z_source AS (SELECT 2 AS x) SELECT x FROM a) w"
+	marker := currentCTEScopeProtocol
+	for _, tt := range []struct {
+		name, query          string
+		intoSession, guarded bool
+	}{
+		{name: "displaced", query: displaced, guarded: true},
+		{name: "displaced_into_session", query: displaced, intoSession: true, guarded: true},
+		{name: "same_bindings", query: "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			definition := viewDefinition{Stmt: "CREATE VIEW d.v AS " + tt.query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
+			view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: tt.intoSession}
+			var buf bytes.Buffer
+			require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+			got := buf.String()
+			guard, drop := strings.Index(got, currentRulesGuard), strings.Index(got, "DROP VIEW")
+			if !tt.guarded {
+				require.Equal(t, -1, guard, got)
+				return
+			}
+			require.Equal(t, 1, strings.Count(got, currentRulesGuard), got)
+			require.Less(t, guard, drop, got)
+			if !tt.intoSession {
+				// The guard binds in the view's database, so the old server
+				// reports the missing table, not a missing database.
+				require.Less(t, strings.Index(got, "USE `d`;"), guard, got)
+			}
+		})
+	}
 }
 
 // A marker this client does not know names rules it cannot follow.
