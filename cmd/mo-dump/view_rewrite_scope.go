@@ -22,21 +22,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// strippedNameShadowed reports whether a name that loses database may bind
-// another object than before.
-//
-// A relation database.name becomes name, which a CTE of the view may also be
-// called. Servers resolve such a name by different CTE scope rules: by the
-// current ones a name masked by a later declaration of the same WITH reads
-// the enclosing CTE of that name, by the old ones the catalog. The binding
-// comparison below models the old rules only, so any CTE of that name
-// refuses the rewrite.
-//
-// A column database.table.column becomes table.column, which another relation
-// called table may bind: a CTE of the view, or an alias or a table of another
-// database in the FROM clause of the column's query block or of a block that
-// encloses it. A relation of a nested block is out of the column's scope.
-func strippedNameShadowed(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
+// strippedColumnTableShadowed reports whether a column given as
+// database.table.column, which loses database, names a table that another
+// relation may also be called: a CTE of the view, or an alias or a table of
+// another database in the FROM clause of the column's query block or of a
+// block that encloses it. A relation of a nested block is out of the
+// column's scope. Without its database the column could bind that relation.
+func strippedColumnTableShadowed(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
 	ctes := viewCTENames(reflect.ValueOf(created.AsSource))
 	// Compared without case: a name that may bind elsewhere under any
 	// setting refuses the rewrite.
@@ -61,11 +53,6 @@ func strippedNameShadowed(created *tree.CreateView, database string, lowerCaseTa
 						shadowed = named(scope, node.CStrParts[1].Origin())
 					}
 					return
-				case *tree.TableName:
-					if node.ExplicitSchema && sameDatabaseName(string(node.SchemaName), database, lowerCaseTableNames) && named(ctes, string(node.ObjectName)) {
-						shadowed = true
-						return
-					}
 				case *tree.Select:
 					// The block's ORDER BY and LIMIT see its FROM clauses.
 					scope = append(slices.Clip(scope), blockRelations(node.Select, database, lowerCaseTableNames)...)

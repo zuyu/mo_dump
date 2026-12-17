@@ -229,7 +229,7 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 			"dump this view with its whole database", database, view.name.name, database)
 	}
 	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
-		return !strippedNameShadowed(created, database, lower)
+		return !strippedColumnTableShadowed(created, database, lower)
 	}) {
 		return "", fmt.Errorf("view %s.%s: without database %s, its names would bind other objects, as a selection from one database restores into the session's database; "+
 			"dump this view with its whole database", database, view.name.name, database)

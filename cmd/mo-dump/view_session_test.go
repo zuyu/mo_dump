@@ -91,6 +91,11 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 			create: "CREATE VIEW src.v AS WITH x AS (SELECT 42 AS id) SELECT w.id FROM " +
 				"(WITH y AS (SELECT id FROM src.x), x AS (SELECT 2 AS id) SELECT id FROM y) AS w",
 			wantErr: "view src.v: without database src, its names would bind other objects"},
+		// A CTE out of the stripped name's scope leaves it on the table
+		// under both rules.
+		{name: "cte_out_of_scope_named_like_table", defaultDatabase: "src",
+			create: "CREATE VIEW src.v AS SELECT d.id FROM src.x, (WITH x AS (SELECT 1 AS id) SELECT id FROM x) AS d",
+			want:   "CREATE VIEW v AS SELECT d.id FROM x, (WITH x AS (SELECT 1 AS id) SELECT id FROM x) AS d"},
 		// A relation in scope of the column: its own block, the ORDER BY of
 		// that block, or a block that encloses it.
 		{name: "column_table_order_by", defaultDatabase: "src",
