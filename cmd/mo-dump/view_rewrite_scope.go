@@ -24,20 +24,22 @@ import (
 
 // strippedColumnTableShadowed reports whether a column given as
 // database.table.column, which loses database, names a table that another
-// relation may also be called: a CTE of the view, or an alias or a table of
+// relation may also be called: a CTE in scope, or an alias or a table of
 // another database in the FROM clause of the column's query block or of a
-// block that encloses it. A relation of a nested block is out of the
-// column's scope. Without its database the column could bind that relation.
+// block that encloses it. A relation of a nested block, or of another branch
+// of a set operation, is out of the column's scope. Without its database the
+// column could bind that relation.
 func strippedColumnTableShadowed(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
-	ctes := viewCTENames(reflect.ValueOf(created.AsSource))
 	// Compared without case: a name that may bind elsewhere under any
 	// setting refuses the rewrite.
 	named := func(names []string, name string) bool {
 		return slices.ContainsFunc(names, func(other string) bool { return strings.EqualFold(other, name) })
 	}
 	shadowed := false
-	var visit func(reflect.Value, []string)
-	visit = func(value reflect.Value, scope []string) {
+	// relations are the CTEs in scope, and the aliases and tables of other
+	// databases that a column qualifier may bind.
+	var visit func(value reflect.Value, relations []string)
+	visit = func(value reflect.Value, relations []string) {
 		if shadowed || !value.IsValid() {
 			return
 		}
@@ -46,84 +48,59 @@ func strippedColumnTableShadowed(created *tree.CreateView, database string, lowe
 			if value.IsNil() {
 				return
 			}
-			if value.CanInterface() {
-				switch node := value.Interface().(type) {
-				case *tree.UnresolvedName:
-					if node.NumParts >= 3 && sameDatabaseName(node.CStrParts[2].Origin(), database, lowerCaseTableNames) {
-						shadowed = named(scope, node.CStrParts[1].Origin())
-					}
-					return
-				case *tree.Select:
-					// The block's ORDER BY and LIMIT see its FROM clauses.
-					scope = append(slices.Clip(scope), blockRelations(node.Select, database, lowerCaseTableNames)...)
-				case *tree.SelectClause:
-					scope = append(slices.Clip(scope), fromRelations(reflect.ValueOf(node.From), database, lowerCaseTableNames)...)
+			switch node := interfaceOf(value).(type) {
+			case *tree.UnresolvedName:
+				if node.NumParts >= 3 && sameDatabaseName(node.CStrParts[2].Origin(), database, lowerCaseTableNames) {
+					shadowed = named(relations, node.CStrParts[1].Origin())
 				}
+				return
+			case *tree.Select:
+				blockCTEs, blockRels := blockNames(node, database, lowerCaseTableNames)
+				relations = append(append(slices.Clip(relations), blockCTEs...), blockRels...)
+			case *tree.SelectClause:
+				relations = append(slices.Clip(relations), fromRelations(reflect.ValueOf(node.From), database, lowerCaseTableNames)...)
 			}
-			visit(value.Elem(), scope)
+			visit(value.Elem(), relations)
 		case reflect.Struct:
 			for i := 0; i < value.NumField(); i++ {
 				if value.Type().Field(i).IsExported() {
-					visit(value.Field(i), scope)
+					visit(value.Field(i), relations)
 				}
 			}
 		case reflect.Slice, reflect.Array:
 			for i := 0; i < value.Len(); i++ {
-				visit(value.Index(i), scope)
+				visit(value.Index(i), relations)
 			}
 		}
 	}
-	visit(reflect.ValueOf(created.AsSource), ctes)
+	visit(reflect.ValueOf(created.AsSource), nil)
 	return shadowed
 }
 
-// viewCTENames lists the names of every CTE the view declares.
-func viewCTENames(value reflect.Value) []string {
-	var names []string
-	var visit func(reflect.Value)
-	visit = func(value reflect.Value) {
-		if !value.IsValid() {
-			return
-		}
-		switch value.Kind() {
-		case reflect.Interface, reflect.Pointer:
-			if value.IsNil() {
-				return
-			}
-			if cte, ok := interfaceOf(value).(*tree.CTE); ok && cte.Name != nil {
-				names = append(names, string(cte.Name.Alias))
-			}
-			visit(value.Elem())
-		case reflect.Struct:
-			for i := 0; i < value.NumField(); i++ {
-				if value.Type().Field(i).IsExported() {
-					visit(value.Field(i))
+// blockNames lists the CTEs a query declares and the relations its FROM
+// clause introduces. The server binds a chain of parenthesized queries in
+// one context, so its outer ORDER BY and LIMIT see the declarations and the
+// FROM clause of every layer. The branches of a set operation are bound in
+// contexts of their own, and the result's ORDER BY sees none of them.
+func blockNames(query *tree.Select, database string, lowerCaseTableNames int64) (ctes, relations []string) {
+	for query != nil {
+		if query.With != nil {
+			for _, cte := range query.With.CTEs {
+				if cte.Name != nil {
+					ctes = append(ctes, string(cte.Name.Alias))
 				}
 			}
-		case reflect.Slice, reflect.Array:
-			for i := 0; i < value.Len(); i++ {
-				visit(value.Index(i))
-			}
+		}
+		switch node := query.Select.(type) {
+		case *tree.SelectClause:
+			return ctes, fromRelations(reflect.ValueOf(node.From), database, lowerCaseTableNames)
+		case *tree.ParenSelect:
+			query = node.Select
+		default:
+			return ctes, nil
 		}
 	}
-	visit(value)
-	return names
-}
-
-// blockRelations lists the relations the FROM clauses of a query block
-// introduce, through its set operations and parentheses.
-func blockRelations(statement tree.SelectStatement, database string, lowerCaseTableNames int64) []string {
-	switch node := statement.(type) {
-	case *tree.SelectClause:
-		return fromRelations(reflect.ValueOf(node.From), database, lowerCaseTableNames)
-	case *tree.UnionClause:
-		return append(blockRelations(node.Left, database, lowerCaseTableNames), blockRelations(node.Right, database, lowerCaseTableNames)...)
-	case *tree.ParenSelect:
-		if node.Select != nil {
-			return blockRelations(node.Select.Select, database, lowerCaseTableNames)
-		}
-	}
-	return nil
+	return ctes, nil
 }
 
 // fromRelations lists the relation names of a FROM clause that a column
