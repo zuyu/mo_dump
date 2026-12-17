@@ -113,11 +113,16 @@ func (s *viewCTEScope) find(name string) *viewCTE {
 		}
 		return nil
 	}
-	if binding := s.bindings[name]; binding != nil && (binding.recursive || !s.inBinding(binding)) {
-		if s.owners.pending(name, binding) {
-			return s.displaced(name, binding)
+	if binding := s.bindings[name]; binding != nil {
+		if binding.recursive || !s.inBinding(binding) {
+			if s.owners.pending(name, binding) {
+				return s.displaced(name, binding)
+			}
+			return binding
 		}
-		return binding
+		if outer := s.displaced(name, binding); outer != nil {
+			return outer
+		}
 	}
 	for parent := s.parent; parent != nil; parent = parent.parent {
 		if parent.active.masked(name) {
@@ -126,11 +131,21 @@ func (s *viewCTEScope) find(name string) *viewCTE {
 			}
 			return nil
 		}
-		if binding := parent.bindings[name]; binding != nil && (binding.recursive || !s.inBinding(binding)) {
-			if s.owners.pending(name, binding) {
-				return s.displaced(name, binding)
+		if binding := parent.bindings[name]; binding != nil {
+			if binding.recursive || !s.inBinding(binding) {
+				if s.owners.pending(name, binding) {
+					return s.displaced(name, binding)
+				}
+				return binding
 			}
-			return binding
+			// A nonrecursive CTE is not in scope in its own body: the name
+			// reads the definition it displaced. A parenthesized WITH
+			// declares into the enclosing block's frame, so that definition
+			// is in no frame above; the server saves it before the inner
+			// WITH is declared.
+			if outer := s.displaced(name, binding); outer != nil {
+				return outer
+			}
 		}
 	}
 	return nil
@@ -292,12 +307,14 @@ func cteBindingChange(old, current *viewReferenceCollector) string {
 // currentRulesGuard fails while it is bound by a server with the old CTE
 // rules, before the script recreates a view those rules would bind
 // differently. Under the old rules the later sibling CTE masks the outer
-// one, so the name falls through to the catalog, where no such table
-// exists, and the error names the requirement. The current rules read the
-// outer CTE; the statement then returns no rows.
+// one, so the name falls through to the catalog. It is read as of timestamp
+// 1, when neither the restore database nor any table of a user existed, so
+// the read fails even where a table of that name exists now. The current
+// rules read the outer CTE, which ignores the timestamp; the statement then
+// returns no rows.
 const currentRulesGuard = "-- The next view binds its CTEs by MatrixOne's current scope rules, and a server with the old rules would bind it differently.\n" +
 	"-- On such a server the following statement fails: restore this dump on a server with the current rules.\n" +
-	"WITH modump_requires_current_cte_scope_rules AS (SELECT 1 AS x) SELECT x FROM (WITH a AS (SELECT x FROM modump_requires_current_cte_scope_rules), " +
+	"WITH modump_requires_current_cte_scope_rules AS (SELECT 1 AS x) SELECT x FROM (WITH a AS (SELECT x FROM modump_requires_current_cte_scope_rules {MO_TS = 1}), " +
 	"modump_requires_current_cte_scope_rules AS (SELECT 2 AS x) SELECT x FROM a) w WHERE x = 0;\n"
 
 func describeBinding(cte *tree.CTE, bound bool) string {

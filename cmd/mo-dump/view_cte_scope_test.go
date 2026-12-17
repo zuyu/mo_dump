@@ -17,15 +17,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 
 	"github.com/stretchr/testify/require"
 )
 
 // The expected relations are the dependencies MatrixOne recorded for each
-// view in database d, where z_source, s, t, q, p, a, b, target, y, z and c
-// are tables: `current` from a server with the current CTE rules (main
+// view in database d, where z_source, s, t, q, p, a, b, target, x, y, z and
+// c are tables: `current` from a server with the current CTE rules (main
 // 948840543b, every view stamped cte_scope_protocol 1), `old` from a server
 // before them (3164bef512, no marker). An old view that the current rules
 // bind differently must be refused, since CREATE VIEW at restore applies the
@@ -71,6 +75,14 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 			current: []string{"t"}, oldErr: "nonrecursive CTE t references itself"},
 		{name: "inner_same_name", query: "WITH s AS (SELECT 1 AS x) SELECT * FROM (WITH s AS (SELECT x FROM s) SELECT * FROM s) w",
 			oldErr: "nonrecursive CTE s references itself"},
+		// A parenthesized WITH declares into the enclosing block: the inner
+		// body still reads the outer CTE it displaced, not a table x.
+		{name: "paren_same_name", query: "WITH x AS (SELECT n FROM z_source) (WITH x AS (SELECT n FROM x) SELECT n FROM x)",
+			current: []string{"z_source"}, oldErr: "-"},
+		{name: "paren_same_name_sibling", query: "WITH x AS (SELECT n FROM z_source) (WITH y AS (SELECT n FROM x), x AS (SELECT n + 10 AS n FROM x) SELECT n FROM y)",
+			current: []string{"z_source"}, oldErr: "-"},
+		{name: "double_paren_same_name", query: "WITH x AS (SELECT n FROM z_source) ((WITH x AS (SELECT n + 100 AS n FROM x) SELECT n FROM x))",
+			current: []string{"z_source"}, oldErr: "-"},
 		{name: "union_body", query: "WITH c AS ((SELECT x FROM s) UNION (SELECT x FROM t)) SELECT * FROM c",
 			current: []string{"s", "t"}, old: []string{"s", "t"}},
 		{name: "displaced_chain", query: "WITH z AS (SELECT 1 AS x) SELECT * FROM (WITH z AS (SELECT 2 AS x) SELECT * FROM (WITH a AS (SELECT x FROM z), z AS (SELECT 3 AS x) SELECT * FROM a) i) o",
@@ -139,7 +151,8 @@ func cteScopeReferences(query string, marker *int64) ([]string, string, error) {
 // The reviewed dumps: with the current rules a masked name reads the
 // displaced CTE, so a view z_source that reads the consumer is no cycle; and
 // a parenthesized CTE body keeps its WITH, so the consumer follows the view
-// z_source it reads.
+// z_source it reads; and a parenthesized WITH of the same name reads the
+// outer CTE.
 func TestOrderViewsByCurrentCTEScope(t *testing.T) {
 	marker := currentCTEScopeProtocol
 	view := func(name, query string) dumpView {
@@ -159,6 +172,16 @@ func TestOrderViewsByCurrentCTEScope(t *testing.T) {
 	ordered, err = orderDumpViews(context.Background(), []dumpView{consumer, source}, mode)
 	require.NoError(t, err)
 	require.Equal(t, []viewName{{"d", "z_source"}, {"d", "a_consumer"}}, []viewName{ordered[0].name, ordered[1].name})
+
+	// A parenthesized WITH of the same name reads the outer CTE, so a view
+	// x that reads the consumer is no cycle.
+	source = view("z_source", "SELECT 1 AS n")
+	consumer = view("a_consumer", "WITH x AS (SELECT n FROM z_source) (WITH x AS (SELECT n FROM x) SELECT n FROM x)")
+	reader := view("x", "SELECT n FROM a_consumer")
+	ordered, err = orderDumpViews(context.Background(), []dumpView{source, consumer, reader}, mode)
+	require.NoError(t, err)
+	require.Equal(t, []viewName{{"d", "z_source"}, {"d", "a_consumer"}, {"d", "x"}},
+		[]viewName{ordered[0].name, ordered[1].name, ordered[2].name})
 }
 
 // A current view that the old rules bind differently is preceded by the
@@ -214,3 +237,39 @@ func TestViewCTEScopeProtocolValues(t *testing.T) {
 }
 
 func ptr(v int64) *int64 { return &v }
+
+// The guard must not depend on the restore database's contents. By the old
+// rules its masked name falls through to the catalog, but only as a read at
+// timestamp 1, which fails whatever exists now; a table named like the
+// sentinel cannot satisfy it. By the current rules it reads only CTEs.
+func TestCurrentRulesGuardReadsNoCurrentRelation(t *testing.T) {
+	sql := currentRulesGuard[strings.Index(currentRulesGuard, "WITH "):]
+	statements, err := mysql.Parse(context.Background(), sql, 1)
+	require.NoError(t, err)
+	defer func() {
+		for _, statement := range statements {
+			statement.Free()
+		}
+	}()
+	require.Len(t, statements, 1)
+	query, ok := statements[0].(*tree.Select)
+	require.True(t, ok)
+	for _, current := range []bool{false, true} {
+		var bindings []viewBinding
+		collector := viewReferenceCollector{defaultDatabase: "restored", refs: make(map[viewName]struct{}), current: current, bindings: &bindings}
+		require.NoError(t, collector.walk(reflect.ValueOf(query), nil))
+		require.NotEmpty(t, bindings)
+		historical := 0
+		for _, binding := range bindings {
+			require.NotEqual(t, "relation", binding.kind, "current rules %v: the guard reads %s now", current, binding.name)
+			if binding.kind == "historical" {
+				historical++
+			}
+		}
+		if current {
+			require.Zero(t, historical, "the current rules read the outer CTE")
+		} else {
+			require.Equal(t, 1, historical, "the old rules fall through to the catalog at timestamp 1")
+		}
+	}
+}
