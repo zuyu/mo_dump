@@ -200,10 +200,12 @@ func (c *viewReferenceCollector) walk(value reflect.Value, scope *viewCTEScope) 
 					// A nonrecursive CTE is not in scope in its own body.
 					binding = scope.find(name)
 				} else {
-					if scope != nil && scope.active != nil && !scope.active.recursive && scope.active.name == name {
+					binding = scope.lookup(name)
+					// A nested WITH may declare the name again: only the
+					// declaration being bound is a reference to itself.
+					if binding != nil && binding == scope.active && !binding.recursive {
 						return fmt.Errorf("nonrecursive CTE %s references itself", name)
 					}
-					binding = scope.lookup(name)
 				}
 				c.bound.add(node, binding)
 				if binding != nil {
