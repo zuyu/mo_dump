@@ -103,6 +103,31 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 		{name: "unused_cte", query: "WITH c AS (SELECT x FROM s) SELECT 1 AS x"},
 		{name: "outer_order_reads_cte", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a) ORDER BY (SELECT max(x) FROM a)",
 			current: []string{"s"}, old: []string{"s"}},
+		// When the current rules compose a WITH query into pages, the clauses
+		// of each layer see only the WITH of that layer and the layers around
+		// it: t in the outer ORDER BY reads the table, not the inner CTE. The
+		// old rules bind every layer in one block, where it reads the CTE.
+		{name: "page_outer_order_reads_table", query: "(WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT max(x) FROM t) LIMIT 1",
+			current: []string{"t"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		{name: "page_inner_order", query: "(WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x ORDER BY x) ORDER BY x * (SELECT max(x) FROM t) LIMIT 1",
+			current: []string{"t"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		{name: "page_middle_layer", query: "((WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT max(x) FROM t)) LIMIT 1",
+			current: []string{"t"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		{name: "page_own_with", query: "WITH t AS (SELECT 7 AS x) (SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT max(x) FROM t) LIMIT 1",
+			oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		{name: "page_in_cte_body", query: "WITH c AS ((WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT max(x) FROM t) LIMIT 1) SELECT x FROM c",
+			current: []string{"t"}, oldErr: "the old rules drop the clauses around the parenthesized body of CTE c"},
+		// A WITH inside the first one stops the descent: its layer and the
+		// layers inside it are bound apart, the layer's own pages around
+		// them, so its ORDER BY sees t but not u.
+		{name: "page_inner_with_moves", query: "WITH a AS (SELECT 1 AS z) ((WITH t AS (SELECT 1 AS k) (WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u))) LIMIT 1",
+			current: []string{"u"}, oldErr: "u reads a CTE by the old rules and a table or view by the current ones"},
+		{name: "page_inner_with_stops", query: "WITH a AS (SELECT 1 AS z) ((WITH t AS (SELECT 1 AS k) (WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u)))",
+			current: []string{"u"}, oldErr: "-"},
+		// The pages of that moved layer are not counted again: inside it, one
+		// ORDER BY over a WITH query without pages binds as one block.
+		{name: "page_moved_layer_inner_block", query: "WITH a AS (SELECT 1 AS z) (WITH t AS (SELECT 1 AS k) ((WITH u AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT max(x) FROM u)) ORDER BY x) LIMIT 1",
+			oldErr: "-"},
 		{name: "sibling_earlier", query: "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b",
 			current: []string{"s"}, old: []string{"s"}},
 		{name: "inner_with_reads_outer", query: "WITH a AS (SELECT x FROM s) SELECT * FROM (WITH b AS (SELECT x FROM a) SELECT * FROM b) w",

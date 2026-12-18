@@ -280,6 +280,21 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "historical_in_sample", defaultDatabase: "src",
 			create:  "CREATE VIEW src.v AS SELECT SAMPLE((SELECT MAX(id) FROM src.person {snapshot='history'}), 1 ROWS) AS m FROM x",
 			wantErr: "view src.v reads person at a snapshot"},
+		// The current rules bind an outer page of a WITH query outside its
+		// CTEs: nation and t name tables there, and the view's own database
+		// holds only the current t.
+		{name: "page_reads_default_database", database: "owned", defaultDatabase: "tpch", current: true,
+			create:  "CREATE VIEW owned.v AS (WITH nation AS (SELECT 7 AS n) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT MAX(n) FROM nation) LIMIT 1",
+			wantErr: "view owned.v resolves unqualified names in database tpch"},
+		{name: "no_page_reads_cte", database: "owned", defaultDatabase: "tpch", current: true,
+			create: "CREATE VIEW owned.v AS (WITH nation AS (SELECT 7 AS n) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(n) FROM nation) LIMIT 1",
+			want:   "CREATE VIEW v AS (WITH nation AS (SELECT 7 AS n) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(n) FROM nation) LIMIT 1"},
+		{name: "historical_page", defaultDatabase: "src", current: true,
+			create:  "CREATE VIEW src.v AS (WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x LIMIT 2) ORDER BY x * (SELECT MAX(x) FROM t {snapshot='history'}) LIMIT 1",
+			wantErr: "view src.v reads t at a snapshot"},
+		{name: "historical_no_page", defaultDatabase: "src", current: true,
+			create: "CREATE VIEW src.v AS (WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(x) FROM t {snapshot='history'}) LIMIT 1",
+			want:   "CREATE VIEW v AS (WITH t AS (SELECT 7 AS x) SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x * (SELECT MAX(x) FROM t {snapshot='history'}) LIMIT 1"},
 		{name: "historical_cte_name", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}",
 			want:   "CREATE VIEW v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}"},

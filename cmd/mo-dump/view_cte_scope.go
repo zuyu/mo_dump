@@ -249,6 +249,50 @@ func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
 	}
 }
 
+// pagedLayers reports whether the current rules compose a chain of
+// parenthesized queries into pages, as bindSelect and ordinaryPaginationWrap
+// do. bindSelect looks through the wrappers around the first WITH that hold
+// nothing but ORDER BY and LIMIT. From that WITH inward each layer up to the
+// next WITH or the innermost query is a page, and so is each wrapper. The
+// chain is composed when two of them sort or limit, when the next WITH stops
+// the descent and one does, or when one does and so does the innermost query.
+// moved marks a first layer whose WITH and clauses are bound outside the
+// chain.
+func pagedLayers(layers []*tree.Select, moved bool) bool {
+	last := len(layers) - 1
+	first := -1
+	for i, layer := range layers {
+		if layer.With != nil && (!moved || i > 0) {
+			first = i
+			break
+		}
+		if i == last || layer.TimeWindow != nil || layer.RankOption != nil || layer.RewriteOption != nil ||
+			layer.SelectLockInfo != nil || layer.Ep != nil || layer.IntoVars != nil || layer.DeprecatedInto || layer.IsPerform {
+			return false
+		}
+	}
+	paged := func(layer *tree.Select) bool { return len(layer.OrderBy) > 0 || layer.Limit != nil }
+	pages := 0
+	for i, layer := range layers[:first] {
+		if paged(layer) && (!moved || i > 0) {
+			pages++
+		}
+	}
+	for i := first; i < last; i++ {
+		layer := layers[i]
+		if layer.TimeWindow != nil || layer.RankOption != nil || layer.SelectLockInfo != nil || layer.Ep != nil || layer.IntoVars != nil {
+			return false
+		}
+		if paged(layer) {
+			pages++
+		}
+		if layer.With != nil && i > first {
+			return pages > 0
+		}
+	}
+	return pages > 1 || (pages == 1 && paged(layers[last]))
+}
+
 func (c *viewReferenceCollector) change(reason string) {
 	if c.changed == "" {
 		c.changed = reason

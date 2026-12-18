@@ -314,17 +314,9 @@ func (c *viewReferenceCollector) selectReferences(query *tree.Select, parent *vi
 }
 
 func (c *viewReferenceCollector) selectInScope(query *tree.Select, scope *viewCTEScope) error {
-	// bindSelect strips this entire parenthesis chain in one BindContext.
-	// All tails therefore see the final block's WITH, not the scope that
-	// happened to be active before entering a ParenSelect child.
 	var layers []*tree.Select
 	for {
 		layers = append(layers, query)
-		if query.With != nil {
-			// A later WITH replaces this block's local declarations; it
-			// does not turn the previous local declarations into a parent.
-			scope = c.viewScopeForWith(query, scope)
-		}
 		paren, ok := query.Select.(*tree.ParenSelect)
 		if !ok {
 			break
@@ -332,9 +324,68 @@ func (c *viewReferenceCollector) selectInScope(query *tree.Select, scope *viewCT
 		query = paren.Select
 	}
 	c.noteLayerClauses(layers)
-	if err := c.walk(reflect.ValueOf(query.Select), scope); err != nil {
+	return c.layersInScope(layers, scope, false)
+}
+
+// layersInScope binds a chain of parenthesized queries, outermost first.
+// bindSelect strips the chain in one BindContext: the clauses of every layer
+// see the WITH of every layer, not the scope that happened to be active
+// before entering a ParenSelect child. The current rules do so too unless
+// they compose the chain into pages (pagedLayers): then the clauses of a
+// layer see only the WITH of that layer and of the layers around it. moved
+// marks a first layer whose WITH and clauses a page around the chain has
+// already bound.
+func (c *viewReferenceCollector) layersInScope(layers []*tree.Select, scope *viewCTEScope, moved bool) error {
+	own := layers
+	if moved {
+		own = layers[1:]
+	}
+	if !c.current || !pagedLayers(layers, moved) {
+		for _, layer := range own {
+			if layer.With != nil {
+				// A later WITH replaces this block's local declarations; it
+				// does not turn the previous local declarations into a parent.
+				scope = c.viewScopeForWith(layer, scope)
+			}
+		}
+		if err := c.walk(reflect.ValueOf(layers[len(layers)-1].Select), scope); err != nil {
+			return err
+		}
+		return c.layerClauses(own, scope)
+	}
+	first := slices.IndexFunc(own, func(layer *tree.Select) bool { return layer.With != nil })
+	// The pages outside the first WITH see none of the chain's CTEs.
+	if err := c.layerClauses(own[:first], scope); err != nil {
 		return err
 	}
+	scope = c.viewScopeForWith(own[first], scope)
+	next := first + 1
+	for next < len(own) && own[next].With == nil {
+		next++
+	}
+	if err := c.layerClauses(own[first:next], scope); err != nil {
+		return err
+	}
+	if next == len(own) {
+		return c.walk(reflect.ValueOf(own[len(own)-1].Select), scope)
+	}
+	// The planner binds the chain from the next WITH inward as a query of
+	// its own. When that layer has pages and layers inside it, its WITH and
+	// its clauses move to a page around them.
+	rest := own[next:]
+	inner := len(rest) > 1 && (len(rest[0].OrderBy) > 0 || rest[0].Limit != nil)
+	if inner {
+		scope = c.viewScopeForWith(rest[0], scope)
+		if err := c.layerClauses(rest[:1], scope); err != nil {
+			return err
+		}
+	}
+	return c.layersInScope(rest, scope, inner)
+}
+
+// layerClauses binds the clauses of each layer other than its WITH and its
+// query: ORDER BY, LIMIT and the like.
+func (c *viewReferenceCollector) layerClauses(layers []*tree.Select, scope *viewCTEScope) error {
 	for _, layer := range layers {
 		if err := c.children(reflect.ValueOf(layer), scope, "With", "Select"); err != nil {
 			return err
