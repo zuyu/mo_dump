@@ -223,21 +223,28 @@ func hasQueryClauses(query *tree.Select) bool {
 
 // noteLayerClauses records a parenthesized query whose clauses the two rules
 // apply differently. The old rules flatten the ORDER BY and LIMIT of every
-// layer into one query block and ignore an inner TIME WINDOW; the current
-// rules apply each layer of a WITH query in turn and use the inner TIME
-// WINDOW.
+// layer into one query block, which sorts and then limits, reject a second
+// ORDER BY or LIMIT, and ignore an inner TIME WINDOW; the current rules may
+// apply each layer of a WITH query in turn and use the inner TIME WINDOW.
+// One sort in the layer of the limit or inside it gives the same rows either
+// way.
 func (c *viewReferenceCollector) noteLayerClauses(layers []*tree.Select) {
-	hasWith, paged := false, 0
+	hasWith, orders, limits, orderAt, limitAt := false, 0, 0, 0, 0
 	for i, layer := range layers {
 		hasWith = hasWith || layer.With != nil
-		if len(layer.OrderBy) > 0 || layer.Limit != nil {
-			paged++
+		if len(layer.OrderBy) > 0 {
+			orders, orderAt = orders+1, i
+		}
+		if layer.Limit != nil {
+			limits, limitAt = limits+1, i
 		}
 		if i > 0 && layer.TimeWindow != nil {
 			c.change("the old rules ignore the TIME WINDOW of a parenthesized query")
 		}
 	}
-	if hasWith && paged > 1 {
+	// layers run from the outermost inward: a sort outside the limit
+	// would sort the limited rows.
+	if hasWith && (orders > 1 || limits > 1 || (orders == 1 && limits == 1 && orderAt < limitAt)) {
 		c.change("the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one")
 	}
 }

@@ -69,6 +69,17 @@ func TestViewCTEScopeMatchesServer(t *testing.T) {
 		// Same relations, different rows: LIMIT then ORDER BY, or one block.
 		{name: "paren_with_paging", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a LIMIT 2) ORDER BY x",
 			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		{name: "paren_with_two_orders", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a ORDER BY x LIMIT 2) ORDER BY x DESC",
+			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		{name: "paren_with_two_limits", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a ORDER BY x LIMIT 5) LIMIT 2",
+			current: []string{"s"}, oldErr: "the old rules merge the ORDER BY and LIMIT clauses of a parenthesized WITH query into one"},
+		// A sort inside the limit: one block sorts and then limits too.
+		{name: "paren_with_order_then_limit", query: "(WITH a AS (SELECT x FROM s) SELECT x FROM a ORDER BY x DESC) LIMIT 1",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "paren_with_order_and_limit", query: "((WITH a AS (SELECT x FROM s) SELECT x FROM a ORDER BY x DESC LIMIT 1))",
+			current: []string{"s"}, old: []string{"s"}},
+		{name: "paren_with_order_deep_then_limit", query: "((WITH a AS (SELECT x FROM s) SELECT x FROM a ORDER BY x DESC)) LIMIT 1 OFFSET 1",
+			current: []string{"s"}, old: []string{"s"}},
 		// The old analysis refuses a CTE named in its own body; it never
 		// guesses, and the current rules match the server.
 		{name: "self_reference", query: "WITH t AS (SELECT x FROM t) SELECT * FROM t",
@@ -197,6 +208,8 @@ func TestCurrentRulesGuard(t *testing.T) {
 		{name: "displaced", query: displaced, guarded: true},
 		{name: "displaced_into_session", query: displaced, intoSession: true, guarded: true},
 		{name: "same_bindings", query: "WITH a AS (SELECT x FROM s), b AS (SELECT x FROM a) SELECT * FROM b"},
+		{name: "order_then_limit", query: "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a ORDER BY x DESC) LIMIT 1"},
+		{name: "limit_then_order", query: "(WITH a AS (SELECT 2 AS x UNION ALL SELECT 1 AS x) SELECT x FROM a LIMIT 1) ORDER BY x DESC", guarded: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			definition := viewDefinition{Stmt: "CREATE VIEW d.v AS " + tt.query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
