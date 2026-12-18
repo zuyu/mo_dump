@@ -214,6 +214,18 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 			"so dump this view with a selection from both databases or with its whole database", view.name.database, view.name.name, view.defaultDatabase())
 	}
 	database, lower := view.name.database, analysis.lowerCaseTableNames
+	for _, current := range []bool{false, true} {
+		before, _ := relationBindings(analysis.create, database, analysis, current)
+		for _, binding := range before {
+			// The session's database holds the current table, not its
+			// history in the snapshot: there the same name may hold other
+			// rows or none.
+			if binding.kind == "historical" && sameDatabaseName(binding.database, database, lower) {
+				return "", fmt.Errorf("view %s.%s reads %s at a snapshot, which a selection from one database cannot move to the session's database; "+
+					"dump this view with its whole database", database, view.name.name, binding.name)
+			}
+		}
+	}
 	want := 0
 	if !parseOneView(analysis.create, analysis, func(created *tree.CreateView) bool {
 		want = databaseQualifiers(reflect.ValueOf(created), database, lower)
@@ -282,9 +294,9 @@ func relationBindings(ddl, database string, analysis viewAnalysis, current bool)
 // is named after an expression that holds a database qualifier. A select item
 // without an alias, other than a column or a star, is named after its
 // expression as written: src.person.id + 1 would become person.id + 1. Its
-// readers see the names of the view's columns, unless the view lists them,
-// and of the columns of derived tables and CTEs, which name a set operation
-// after its first query; the names of other subqueries are not seen.
+// readers see the names of the columns of the view, of derived tables and of
+// CTEs, which name a set operation after its first query, unless a column
+// list names them all; the names of other subqueries are not seen.
 func expressionNamesChange(created *tree.CreateView, database string, lowerCaseTableNames int64) bool {
 	var visit func(value reflect.Value, seen bool) bool
 	visit = func(value reflect.Value, seen bool) bool {
@@ -301,9 +313,9 @@ func expressionNamesChange(created *tree.CreateView, database string, lowerCaseT
 				return visit(reflect.ValueOf(node.Select), false)
 			case *tree.AliasedTableExpr:
 				// A query in the FROM clause is a derived table.
-				return visit(reflect.ValueOf(node.Expr), true)
+				return visit(reflect.ValueOf(node.Expr), len(node.As.Cols) == 0)
 			case *tree.CTE:
-				return visit(reflect.ValueOf(node.Stmt), true)
+				return visit(reflect.ValueOf(node.Stmt), len(node.Name.Cols) == 0)
 			case *tree.UnionClause:
 				// A set operation is named after its first query.
 				return visit(reflect.ValueOf(node.Left), seen) || visit(reflect.ValueOf(node.Right), false)
