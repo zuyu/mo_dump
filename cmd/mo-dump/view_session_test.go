@@ -250,6 +250,15 @@ func TestShowDumpViewIntoSession(t *testing.T) {
 		{name: "historical_wrapped_cte_other_database", defaultDatabase: "src", current: true,
 			create: "CREATE VIEW src.v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c",
 			want:   "CREATE VIEW v AS WITH c AS (WITH q AS (SELECT x FROM other.t {snapshot='history'}) (SELECT x FROM q)) SELECT x FROM c"},
+		// Both rule sets bind src.t in the body of t to the table, so the
+		// view has no guard; without its database, the old rules take t for
+		// the CTE itself and fail.
+		{name: "cte_body_reads_table_of_its_name", defaultDatabase: "src",
+			create:  "CREATE VIEW src.v AS WITH t AS (SELECT x FROM src.t) SELECT x FROM t",
+			wantErr: "its names would bind other objects"},
+		{name: "cte_body_reads_table_of_its_name_current", defaultDatabase: "src", current: true,
+			create:  "CREATE VIEW src.v AS WITH t AS (SELECT x FROM src.t) SELECT x FROM t",
+			wantErr: "its names would bind other objects"},
 		{name: "historical_cte_name", defaultDatabase: "src",
 			create: "CREATE VIEW src.v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}",
 			want:   "CREATE VIEW v AS WITH person AS (SELECT 1 AS id) SELECT id FROM person {snapshot='history'}"},

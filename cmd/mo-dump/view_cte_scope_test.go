@@ -233,6 +233,45 @@ func TestCurrentRulesGuard(t *testing.T) {
 	}
 }
 
+// A guarded view is recreated only by a server with the current rules, so a
+// selection from one database compares its bindings by those rules alone:
+// the old ones need not bind it. Its own name and the names of its query
+// lose the database as for any view, and the output is the same whether
+// the view was named with its database or not.
+func TestCurrentRulesGuardIntoSession(t *testing.T) {
+	marker := currentCTEScopeProtocol
+	for _, tt := range []struct {
+		name, query, want string
+	}{
+		// The old rules take the inner t for the CTE itself, an error.
+		{name: "self_reference", query: "WITH t AS (SELECT x FROM t) SELECT x FROM t",
+			want: "WITH t AS (SELECT x FROM t) SELECT x FROM t"},
+		{name: "self_reference_qualified_read", query: "WITH t AS (SELECT x FROM t) SELECT t.x FROM t, d.y",
+			want: "WITH t AS (SELECT x FROM t) SELECT t.x FROM t, y"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			creates := []string{"CREATE VIEW d.v AS ", "CREATE VIEW v AS "}
+			outputs := make([]string, 0, len(creates))
+			for _, create := range creates {
+				definition := viewDefinition{Stmt: create + tt.query, DefaultDatabase: "d", CTEScopeProtocol: &marker}
+				view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: true}
+				var buf bytes.Buffer
+				require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}), create)
+				require.Contains(t, buf.String(), currentRulesGuard+"DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS "+tt.want+";\n")
+				outputs = append(outputs, buf.String())
+			}
+			require.Equal(t, outputs[0], outputs[1])
+		})
+	}
+	// By the current rules the outer t of a snapshot read is the CTE, which
+	// ignores the snapshot; the old rules, which do not count, fail.
+	definition := viewDefinition{Stmt: "CREATE VIEW d.v AS WITH t AS (SELECT x FROM t) SELECT x FROM t {snapshot='s'}", DefaultDatabase: "d", CTEScopeProtocol: &marker}
+	view := dumpView{name: viewName{"d", "v"}, create: definition.Stmt, definition: &definition, intoSession: true}
+	var buf bytes.Buffer
+	require.NoError(t, showDumpView(sinkOver(&buf), view, viewSQLMode{lowerCaseTableNames: 1}))
+	require.Contains(t, buf.String(), currentRulesGuard+"DROP VIEW IF EXISTS `v`;\nCREATE VIEW v AS WITH t AS (SELECT x FROM t) SELECT x FROM t {snapshot='s'};")
+}
+
 // A marker this client does not know names rules it cannot follow.
 func TestViewCTEScopeProtocolValues(t *testing.T) {
 	for _, tt := range []struct {

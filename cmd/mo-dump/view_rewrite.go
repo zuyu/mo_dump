@@ -252,8 +252,14 @@ func sessionViewDDL(view dumpView, analysis viewAnalysis) (string, error) {
 	// as before, with the session's database in place of the view's own.
 	// The restore server binds CTE names by the current rules, or by the
 	// old ones when it predates them; the names must keep their bindings
-	// under both.
-	for _, current := range []bool{false, true} {
+	// under both. A view that the old rules would bind otherwise, or not at
+	// all, follows a guard that fails on such a server: then only the
+	// current rules count.
+	rules := []bool{false, true}
+	if analysis.oldRulesChange != "" {
+		rules = []bool{true}
+	}
+	for _, current := range rules {
 		before, beforeOK := relationBindings(analysis.create, database, analysis, current)
 		after, afterOK := relationBindings(ddl, database, analysis, current)
 		if !beforeOK || !afterOK || !slices.EqualFunc(before, after, func(a, b viewBinding) bool {
